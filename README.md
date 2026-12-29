@@ -14,7 +14,7 @@ A lightweight, robust, and zero-CGO Go daemon and CLI tool to collect real-time 
 
 * **Overland Webhook Server:** Collects batched location updates via HTTP `POST /api` with Bearer token authentication.
 * **Daily Partitioned Storage:** Automatically stores records into UTC daily SQLite databases (`/var/lib/geojson-collector/YYYY-MM-DD.sqlite`).
-* **Sudden Termination & Crash Resilience:** Runs SQLite with Write-Ahead Logging (`WAL`), `synchronous = NORMAL`, and `busy_timeout = 5000`. Cleanly folds and truncates WAL sidecars on connection eviction and shutdown. Fully crash-resilient across sudden process termination or system reboots.
+* **Sudden Termination & Crash Resilience:** Runs SQLite with Write-Ahead Logging (`WAL`), `synchronous = NORMAL`, and `busy_timeout = 5000`. Cleanly folds and truncates WAL sidecars on connection eviction and shutdown. Stored points survive a crash of the daemon, and a power loss cannot corrupt the databases.
 * **Intelligent Deduplication:** Prevents duplicate stationary samples from the same device within a configurable radius (default `1.0m`) and time delta (default `60s`), including concurrent requests to the daemon and UTC midnight boundaries. Uses `unique_id` when available, otherwise `device_id`; unidentified devices share a separate group. Trip and action events are retained, with exact event retries deduplicated.
 * **Sanity & Telemetry Filtering:** Rejects corrupted GPS coordinates, unphysical speeds (e.g. supersonic glitches > Mach 3), clock-drift future timestamps, or malformed data while logging warnings to `stderr`.
 * **Timelinize-Ready RFC 7946 GeoJSON Exporter:** CLI `export` subcommand extracts time intervals into standard GeoJSON FeatureCollections, mapped with well-known keys (`velocity`, `heading`, `accuracy`, `altitude`, `timestamp`, `motion`, `battery_level`, `wifi`, etc.) directly consumable by the Timelinize GeoJSON importer.
@@ -103,7 +103,7 @@ By default, `geojson-collector` reads `/etc/geojson-collector/config.json`.
 |---|---|---|---|---|
 | `host` | `string` | `""` (all IPs) | IP / Host interface to bind on | `GEOJSON_COLLECTOR_HOST` |
 | `port` | `int` | `9696` | TCP port for HTTP server | `GEOJSON_COLLECTOR_PORT` |
-| `auth_token` | `string` | `""` | Bearer token checked on `/api` | `GEOJSON_COLLECTOR_AUTH_TOKEN` |
+| `auth_token` | `string` | `""` | Bearer token checked on `/api`, without surrounding whitespace | `GEOJSON_COLLECTOR_AUTH_TOKEN` |
 | `data_dir` | `string` | `/var/lib/geojson-collector` | Directory for daily SQLite files | `GEOJSON_COLLECTOR_DATA_DIR` |
 | `dedup_radius_meters` | `float` | `1.0` | Duplicate spatial radius threshold (meters) | `GEOJSON_COLLECTOR_DEDUP_RADIUS` |
 | `dedup_interval_seconds` | `float` | `60.0` | Duplicate temporal window threshold (seconds) | `GEOJSON_COLLECTOR_DEDUP_INTERVAL` |
@@ -169,7 +169,7 @@ geojson-collector serve --port 9696 --auth-token "mytoken" --data-dir /var/lib/g
 
 ### 2. Exporting GeoJSON
 
-The `export` subcommand streams points for any arbitrary time range into standard RFC 7946 GeoJSON, preserving fractional timestamp precision. File output replaces an existing export only after the new export completes successfully. It refuses to overwrite daily SQLite databases, their sidecars, or the configuration file it loaded.
+The `export` subcommand streams points for any arbitrary time range into standard RFC 7946 GeoJSON, preserving fractional timestamp precision. File output replaces an existing export only after the new export completes successfully; interrupting it removes the partial file. It refuses to overwrite daily SQLite databases, their sidecars, or the configuration file it loaded.
 
 For databases owned by the systemd service, run the exporter as the service account and redirect stdout from your own shell:
 
@@ -213,12 +213,12 @@ geojson-collector export \
 The exported GeoJSON is fully compatible with [Timelinize](https://github.com/timelinize/timelinize).
 
 `geojson-collector` ensures that all extracted properties are preserved and well-known fields are aligned with Timelinize expectations:
-* `timestamp` (ISO8601) $\rightarrow$ item `Timestamp`
-* `altitude` $\rightarrow$ item `Location.Altitude`
-* `speed` & `velocity` $\rightarrow$ item metadata `Velocity`
-* `course` & `heading` $\rightarrow$ item metadata `Heading`
-* `horizontal_accuracy` & `accuracy` $\rightarrow$ item `Location.Uncertainty`
-* `motion`, `battery_state`, `battery_level`, `wifi`, `device_id`, etc. $\rightarrow$ item `Metadata`
+* `timestamp` (ISO8601) → item `Timestamp`
+* `altitude` → item `Location.Altitude`
+* `speed` & `velocity` → item metadata `Velocity`
+* `course` & `heading` → item metadata `Heading`
+* `horizontal_accuracy` & `accuracy` → item `Location.Uncertainty`
+* `motion`, `battery_state`, `battery_level`, `wifi`, `device_id`, etc. → item `Metadata`
 
 Import into Timelinize:
 
@@ -275,7 +275,7 @@ PRAGMA foreign_keys = ON;
 PRAGMA temp_store = MEMORY;
 ```
 
-In WAL mode, `NORMAL` guarantees database consistency across application crashes and power cuts while eliminating blocking disk sync bottlenecks on every transaction commit. When databases are evicted from the active cache or when the service shuts down, `PRAGMA wal_checkpoint(TRUNCATE)` is executed to cleanly merge WAL frames back into the main database file and truncate WAL sidecars.
+In WAL mode, `NORMAL` guarantees database consistency across application crashes and power cuts while eliminating blocking disk sync bottlenecks on every transaction commit. The trade-off is durability: a power cut or kernel crash can roll back the most recent commits, and Overland does not resend points it has already uploaded successfully. When databases are evicted from the active cache or when the service shuts down, `PRAGMA wal_checkpoint(TRUNCATE)` is executed to cleanly merge WAL frames back into the main database file and truncate WAL sidecars.
 
 Accepted points in an upload commit in one transaction per UTC day. If a later day's transaction fails, earlier days may already be committed; retrying the upload deduplicates those points. The daemon caches at most two daily databases with one SQLite connection each.
 
@@ -287,7 +287,7 @@ When an older partition is opened for writing, nonfinite `altitude`, `desired_ac
 
 ## 🐧 Systemd Service Setup
 
-`geojson-collector` uses `systemd-sysusers` for declarative system user provisioning and `systemd`'s `StateDirectory` / `ConfigurationDirectory` directives to automatically manage `/var/lib/geojson-collector` and `/etc/geojson-collector` ownership and permissions.
+`geojson-collector` uses `systemd-sysusers` for declarative system user provisioning and `systemd`'s `StateDirectory` / `ConfigurationDirectory` directives to create `/var/lib/geojson-collector`, owned by the service account, and `/etc/geojson-collector`, owned by root.
 
 ### 1. Declarative System User (`systemd-sysusers`)
 
@@ -356,10 +356,12 @@ Receives batches of location points in the format sent by Overland.
 * **Error Responses:**
   * `401 Unauthorized`: `{"result": "unauthorized"}`
   * `400 Bad Request`: `{"result": "invalid json payload: ..."}`
+  * `405 Method Not Allowed`: `{"result": "method not allowed"}`
+  * `413 Request Entity Too Large`: `{"result": "error reading body: ..."}` for bodies over 10 MiB
   * `500 Internal Server Error`: `{"result": "database error ..."}`
 
 ### `GET /health` or `GET /api`
-Health check endpoint returning `200 OK` `{"result": "ok"}`.
+Health check endpoint returning `200 OK` `{"result": "ok"}`. `HEAD` is also supported.
 
 ---
 
