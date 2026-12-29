@@ -27,6 +27,7 @@ bin/
 .vscode/
 *.swp
 *~
+*.sync-conflict-*
 
 # Local task notes
 /tasks/
