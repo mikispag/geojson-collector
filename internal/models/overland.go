@@ -276,6 +276,11 @@ func parseTimestamp(val interface{}) (time.Time, string, error) {
 		}
 		for _, format := range formats {
 			if t, err := time.Parse(format, v); err == nil {
+				// Parse gives unknown abbreviations such as "CEST" a fabricated zero
+				// offset, which would silently shift the timestamp by hours.
+				if zone, offset := t.Zone(); offset == 0 && t.Location() != time.Local && zone != "" && zone != "UTC" && zone != "GMT" {
+					return time.Time{}, "", fmt.Errorf("ambiguous time zone %q in timestamp %q", zone, v)
+				}
 				if !time.Unix(0, t.UnixNano()).Equal(t) {
 					return time.Time{}, "", fmt.Errorf("timestamp outside nanosecond storage range: %q", v)
 				}
@@ -445,7 +450,7 @@ func getInt(m map[string]interface{}, keys ...string) (int, error) {
 			return i, nil
 		}
 	}
-	return 0, fmt.Errorf("invalid %s: expected integer, got %v", keys[0], val)
+	return 0, fmt.Errorf("invalid %s: expected integer, got %q", keys[0], fmt.Sprint(val))
 }
 
 func getString(m map[string]interface{}, keys ...string) string {

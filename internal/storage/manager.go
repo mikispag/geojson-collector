@@ -132,7 +132,9 @@ func restrictPermissions(path string, mode os.FileMode) error {
 	if info.Mode().Perm() & ^mode == 0 {
 		return nil
 	}
-	if err := os.Chmod(path, info.Mode().Perm()&mode); err != nil {
+	// Chmod also replaces setgid and sticky bits, so carry them over.
+	special := info.Mode() & (os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
+	if err := os.Chmod(path, special|info.Mode().Perm()&mode); err != nil {
 		return fmt.Errorf("restricting permissions for %s: %w", path, err)
 	}
 	return nil
@@ -164,11 +166,12 @@ func (m *Manager) getDBForDate(ctx context.Context, dateStr string) (*sql.DB, er
 			if !m.readOnly {
 				checkpointDB(oldestDB)
 			}
-			if err := oldestDB.Close(); err != nil {
-				return nil, err
-			}
+			// Forget the handle even if closing fails: it is unusable either way.
 			delete(m.dbs, oldestKey)
 			delete(m.lastAccess, oldestKey)
+			if err := oldestDB.Close(); err != nil {
+				return nil, fmt.Errorf("closing database %s: %w", oldestKey, err)
+			}
 		} else {
 			break
 		}
@@ -571,7 +574,7 @@ func (m *Manager) visitLocations(ctx context.Context, start, end time.Time, visi
 		if err != nil {
 			return err
 		}
-		if err := queryLocations(ctx, db, startUTC.UnixNano(), endUTC.UnixNano(), visit); err != nil {
+		if err := m.queryDay(ctx, db, startUTC.UnixNano(), endUTC.UnixNano(), visit); err != nil {
 			var sqliteErr *sqlite.Error
 			if m.readOnly && errors.As(err, &sqliteErr) && sqliteErr.Code()&255 == 8 {
 				return fmt.Errorf("querying locations from %s: WAL sidecars need directory write access when absent; run export as the service account that owns the data directory: %w", dateStr, err)
@@ -586,6 +589,21 @@ func (m *Manager) visitLocations(ctx context.Context, start, end time.Time, visi
 // GetLocationsInRange is an alias for GetLocationsInWindow, returning sorted records.
 func (m *Manager) GetLocationsInRange(ctx context.Context, start, end time.Time) ([]models.LocationRecord, error) {
 	return m.GetLocationsInWindow(ctx, start, end)
+}
+
+func (m *Manager) queryDay(ctx context.Context, db *sql.DB, startNano, endNano int64, visit func(models.LocationRecord) error) error {
+	if m.readOnly {
+		// The writer creates each file before its schema, so a crash or a
+		// concurrent first write can expose a database without the table.
+		var tables int
+		if err := db.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'locations'").Scan(&tables); err != nil {
+			return err
+		}
+		if tables == 0 {
+			return nil
+		}
+	}
+	return queryLocations(ctx, db, startNano, endNano, visit)
 }
 
 func queryLocations(ctx context.Context, db *sql.DB, startNano, endNano int64, visit func(models.LocationRecord) error) error {
