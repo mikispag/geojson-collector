@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -135,6 +136,10 @@ func (c *Config) Validate() error {
 	}
 	if c.DataDir == "" {
 		return fmt.Errorf("data_dir cannot be empty")
+	}
+	// Tokens presented by clients are trimmed, so a padded one could never match.
+	if strings.TrimSpace(c.AuthToken) != c.AuthToken {
+		return fmt.Errorf("auth_token must not start or end with whitespace")
 	}
 	if math.IsNaN(c.DedupRadiusMeters) || math.IsInf(c.DedupRadiusMeters, 0) || c.DedupRadiusMeters < 0 {
 		return fmt.Errorf("dedup_radius_meters must be finite and nonnegative: %v", c.DedupRadiusMeters)

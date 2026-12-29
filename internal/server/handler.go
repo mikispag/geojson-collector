@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -16,6 +17,9 @@ import (
 	"github.com/mikispag/geojson-collector/internal/models"
 	"github.com/mikispag/geojson-collector/internal/storage"
 )
+
+// maxBodyBytes limits each request body to prevent memory exhaustion.
+const maxBodyBytes = 10 * 1024 * 1024
 
 // Server encapsulates the HTTP handler, configuration, and storage.
 type Server struct {
@@ -47,7 +51,7 @@ func (s *Server) writeJSON(w http.ResponseWriter, statusCode int, result string)
 	_ = json.NewEncoder(w).Encode(JSONResponse{Result: result})
 }
 
-// AuthMiddleware validates the Authorization Bearer token if configured.
+// checkAuth validates the Authorization Bearer token if configured.
 func (s *Server) checkAuth(r *http.Request) bool {
 	if s.cfg.AuthToken == "" {
 		return true
@@ -71,12 +75,13 @@ func (s *Server) checkAuth(r *http.Request) bool {
 
 // HandleAPI handles POST /api Overland webhook requests as well as health checks.
 func (s *Server) HandleAPI(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet {
+	switch r.Method {
+	case http.MethodPost:
+	case http.MethodGet, http.MethodHead:
 		s.writeJSON(w, http.StatusOK, "ok")
 		return
-	}
-
-	if r.Method != http.MethodPost {
+	default:
+		w.Header().Set("Allow", "GET, HEAD, POST")
 		s.writeJSON(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
@@ -84,16 +89,20 @@ func (s *Server) HandleAPI(w http.ResponseWriter, r *http.Request) {
 	// Validate authorization
 	if !s.checkAuth(r) {
 		s.logger.Printf("[WARN] unauthorized request from %s", r.RemoteAddr)
+		w.Header().Set("WWW-Authenticate", "Bearer")
 		s.writeJSON(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 
-	// Limit request body to 10MB to prevent memory exhaustion
-	r.Body = http.MaxBytesReader(w, r.Body, 10*1024*1024)
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	bodyBytes, err := io.ReadAll(r.Body)
 	if err != nil {
 		s.logger.Printf("[WARN] error reading request body: %v", err)
-		s.writeJSON(w, http.StatusBadRequest, fmt.Sprintf("error reading body: %v", err))
+		status := http.StatusBadRequest
+		if tooLarge := (*http.MaxBytesError)(nil); errors.As(err, &tooLarge) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		s.writeJSON(w, status, fmt.Sprintf("error reading body: %v", err))
 		return
 	}
 
@@ -173,7 +182,8 @@ func (s *Server) loggingMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		next.ServeHTTP(w, r)
-		s.logger.Printf("%s %s in %v", r.Method, r.URL.Path, time.Since(start))
+		// Quote the decoded path: it is untrusted and may contain newlines.
+		s.logger.Printf("%s %q in %v", r.Method, r.URL.Path, time.Since(start))
 	})
 }
 

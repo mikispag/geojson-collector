@@ -164,3 +164,14 @@ func TestListenAddr(t *testing.T) {
 		}
 	}
 }
+
+// Presented tokens are trimmed, so a padded configured token could never match.
+func TestValidateRejectsPaddedAuthToken(t *testing.T) {
+	for _, token := range []string{"secret\n", " secret", " "} {
+		cfg := config.DefaultConfig()
+		cfg.AuthToken = token
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("accepted token %q", token)
+		}
+	}
+}

@@ -36,9 +36,12 @@ func NewDaemon(cfg *config.Config, mgr *storage.Manager, logger *log.Logger) *Da
 		Addr:              cfg.ListenAddr(),
 		Handler:           srv.Routes(),
 		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      15 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		// Phones upload batches over slow links. A timed-out batch is retried in
+		// full, so a tight limit could stop the queue from ever draining.
+		ReadTimeout: 60 * time.Second,
+		// Starts once headers are read, so it must also cover receiving the body.
+		WriteTimeout: 90 * time.Second,
+		IdleTimeout:  60 * time.Second,
 	}
 
 	return &Daemon{
@@ -51,6 +54,11 @@ func NewDaemon(cfg *config.Config, mgr *storage.Manager, logger *log.Logger) *Da
 
 // Run starts the HTTP server and blocks until SIGINT/SIGTERM is received.
 func (d *Daemon) Run() error {
+	// Register before accepting requests so an early signal still shuts down cleanly.
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigChan)
+
 	ln, err := net.Listen("tcp", d.cfg.ListenAddr())
 	if err != nil {
 		return fmt.Errorf("listening on %s: %w", d.cfg.ListenAddr(), err)
@@ -69,11 +77,6 @@ func (d *Daemon) Run() error {
 			errChan <- err
 		}
 	}()
-
-	// Listen for shutdown signals
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM, syscall.SIGINT)
-	defer signal.Stop(sigChan)
 
 	select {
 	case err := <-errChan:
