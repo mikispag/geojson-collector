@@ -2,12 +2,16 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/mikispag/geojson-collector/internal/config"
@@ -17,7 +21,7 @@ import (
 )
 
 var (
-	// Version is populated during build or defaults to dev
+	// Version can be overridden at build time with -ldflags "-X main.Version=...".
 	Version = "1.0.0"
 )
 
@@ -115,17 +119,33 @@ func main() {
 			fmt.Print(rootHelp)
 		}
 	default:
-		fmt.Fprintf(os.Stderr, "Unknown command: %s\n\n", cmd)
-		fmt.Print(rootHelp)
+		fmt.Fprintf(os.Stderr, "Unknown command: %s\n\n%s", cmd, rootHelp)
 		os.Exit(1)
 	}
 }
 
+// parseFlags parses args and reports whether help was requested and printed.
+// Usage errors go to stderr so they cannot end up in redirected export output.
+func parseFlags(fs *flag.FlagSet, args []string, help string) (bool, error) {
+	fs.SetOutput(io.Discard) // The caller reports the returned error once.
+	fs.Usage = func() {}
+	if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
+		fmt.Print(help)
+		return true, nil
+	} else if err != nil {
+		fmt.Fprint(os.Stderr, help)
+		return false, err
+	}
+	// Parsing stops at the first positional argument. Reject it, otherwise any
+	// later flag, including --auth-token, would be silently ignored.
+	if fs.NArg() > 0 {
+		return false, fmt.Errorf("unexpected argument %q: remaining arguments would be ignored", fs.Arg(0))
+	}
+	return false, nil
+}
+
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	fs.Usage = func() {
-		fmt.Print(serveHelp)
-	}
 
 	var (
 		configPath    string
@@ -149,10 +169,7 @@ func runServe(args []string) error {
 	fs.Float64Var(&dedupRadius, "dedup-radius", -1, "Deduplication radius in meters")
 	fs.Float64Var(&dedupInterval, "dedup-interval", -1, "Deduplication interval in seconds")
 
-	if err := fs.Parse(args); err != nil {
-		if err == flag.ErrHelp {
-			return nil
-		}
+	if help, err := parseFlags(fs, args, serveHelp); help || err != nil {
 		return err
 	}
 
@@ -182,6 +199,8 @@ func runServe(args []string) error {
 	if err != nil {
 		return fmt.Errorf("initializing storage manager: %w", err)
 	}
+	// Graceful shutdown closes storage itself; this covers listen and serve failures.
+	defer mgr.Close()
 
 	logger := log.New(os.Stderr, "[geojson-collector] ", log.LstdFlags|log.Lmsgprefix)
 	daemon := server.NewDaemon(cfg, mgr, logger)
@@ -191,9 +210,6 @@ func runServe(args []string) error {
 
 func runExport(args []string) error {
 	fs := flag.NewFlagSet("export", flag.ContinueOnError)
-	fs.Usage = func() {
-		fmt.Print(exportHelp)
-	}
 
 	var (
 		fromStr    string
@@ -214,10 +230,7 @@ func runExport(args []string) error {
 	fs.StringVar(&outputPath, "o", "", "Output file path (shorthand)")
 	fs.BoolVar(&pretty, "pretty", false, "Pretty-print indented JSON")
 
-	if err := fs.Parse(args); err != nil {
-		if err == flag.ErrHelp {
-			return nil
-		}
+	if help, err := parseFlags(fs, args, exportHelp); help || err != nil {
 		return err
 	}
 
@@ -285,10 +298,15 @@ func runExport(args []string) error {
 	}
 	defer mgr.Close()
 
-	ctx := context.Background()
 	if outputPath == "" {
-		return exporter.ExportGeoJSON(ctx, mgr, fromTime, toTime, os.Stdout, pretty)
+		return exporter.ExportGeoJSON(context.Background(), mgr, fromTime, toTime, os.Stdout, pretty)
 	}
+
+	// Cancel on termination so the deferred cleanup removes the partial output.
+	// Restoring the default handling then lets a second signal exit immediately.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	context.AfterFunc(ctx, stop)
 
 	f, err := os.CreateTemp(filepath.Dir(outputPath), "."+filepath.Base(outputPath)+".tmp-*")
 	if err != nil {
@@ -304,6 +322,9 @@ func runExport(args []string) error {
 	}
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("closing output file: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := os.Rename(f.Name(), outputPath); err != nil {
 		return fmt.Errorf("replacing output file %s: %w", outputPath, err)
